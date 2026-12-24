@@ -58,7 +58,6 @@
               id: 'USR-ADMIN',
               name: 'أ. عبدالله السبيعي',
               email: 'admin@furqan.demo',
-              password: '123',
               role: 'admin',
               roleLabel: 'مدير النظام',
               title: 'المدير التنفيذي للمنظومة',
@@ -70,7 +69,6 @@
               id: 'USR-STAFF',
               name: 'أ. فهد القحطاني',
               email: 'staff@furqan.demo',
-              password: '123',
               role: 'staff',
               roleLabel: 'موظف',
               title: 'مشرف حلقات تحفيظ',
@@ -82,7 +80,6 @@
               id: 'USR-STUDENT',
               name: 'عمر الزهراني',
               email: 'student@furqan.demo',
-              password: '123',
               role: 'student',
               roleLabel: 'دارس',
               title: 'دارس في حلقة النور',
@@ -308,7 +305,6 @@
       STORE_NAME: 'app_state',
       LS_FALLBACK_KEY: 'furqan_v2_state_fallback',
       LS_THEME_KEY: 'furqan_v2_theme',
-      LS_SESSION_KEY: 'furqan_v2_session',
       storageMode: 'IndexedDB',
       db: null,
       channel: null,
@@ -377,6 +373,7 @@
             });
             if (data) {
               this.state = data;
+              if (this.stripDemoPasswords()) await this.save('remove_demo_passwords', false);
               return this.state;
             }
           } catch (e) {
@@ -389,6 +386,7 @@
           const raw = localStorage.getItem(this.LS_FALLBACK_KEY);
           if (raw) {
             this.state = JSON.parse(raw);
+            if (this.stripDemoPasswords()) await this.save('remove_demo_passwords', false);
             return this.state;
           }
         } catch {}
@@ -397,6 +395,17 @@
         this.state = DemoData.createSeedState();
         await this.save('seed', false);
         return this.state;
+      },
+
+      stripDemoPasswords() {
+        let changed = false;
+        for (const user of this.state?.users || []) {
+          if (Object.prototype.hasOwnProperty.call(user, 'password')) {
+            delete user.password;
+            changed = true;
+          }
+        }
+        return changed;
       },
 
       async save(reason = 'update', broadcast = true) {
@@ -442,25 +451,6 @@
         if (metaTheme) metaTheme.setAttribute('content', ({official:'#4b1427',dark:'#050505',light:'#ffffff',blue:'#12365b',green:'#164b3a'})[safeTheme]);
       },
 
-      getSessionUser() {
-        try {
-          const raw = localStorage.getItem(this.LS_SESSION_KEY);
-          if (!raw) return null;
-          const id = JSON.parse(raw).userId;
-          return this.state?.users?.find(u => u.id === id) || null;
-        } catch {
-          return null;
-        }
-      },
-
-      setSession(userId) {
-        if (userId) {
-          localStorage.setItem(this.LS_SESSION_KEY, JSON.stringify({ userId, loginAt: new Date().toISOString() }));
-        } else {
-          localStorage.removeItem(this.LS_SESSION_KEY);
-        }
-      },
-
       exportCSV(filename, headers, rows) {
         const bom = '\uFEFF';
         const csvLines = [
@@ -485,6 +475,8 @@
     const UIController = {
       currentRoute: 'dashboard',
       currentUser: null,
+      cloudProfiles: [],
+      startupError: '',
       notifDropdownOpen: false,
       mobileMenuOpen: false,
       supportOpen: false,
@@ -550,11 +542,35 @@
       async boot() {
         DemoStore.setTheme(DemoStore.getTheme());
         await DemoStore.init((reason) => {
-          this.currentUser = DemoStore.getSessionUser();
           this.render();
           this.toast('تمت مزامنة التغييرات من تبويب آخر', 'info');
         });
-        this.currentUser = DemoStore.getSessionUser();
+        try {
+          if (!window.supabase?.createClient || !window.FURQAN_SUPABASE_URL || !window.FURQAN_SUPABASE_ANON_KEY) {
+            throw new Error('مكتبة أو إعداد Supabase غير متوفر');
+          }
+          this.supabase = window.supabase.createClient(
+            window.FURQAN_SUPABASE_URL,
+            window.FURQAN_SUPABASE_ANON_KEY
+          );
+          this.supabase.auth.onAuthStateChange((event) => {
+            if (event === 'PASSWORD_RECOVERY') this.openPasswordRecoveryModal();
+            if (event === 'SIGNED_OUT' && this.currentUser) {
+              this.currentUser = null;
+              this.cloudProfiles = [];
+              this.render();
+            }
+          });
+          const { data, error } = await this.supabase.auth.getSession();
+          if (error) throw error;
+          if (data.session) {
+            await this.loadCloudUser(data.session.user);
+          }
+        } catch (error) {
+          console.error('تعذر تهيئة Supabase:', error);
+          this.startupError = 'تعذر الاتصال بـSupabase. تحقق من الإعدادات وتشغيل ملف supabase-setup.sql.';
+          if (this.supabase) await this.supabase.auth.signOut();
+        }
 
         window.addEventListener('online', () => {
           this.toast('تم استعادة الاتصال بالإنترنت', 'success');
@@ -658,11 +674,42 @@
       },
 
       /* ----------------- Auth Actions ----------------- */
-      quickLogin(userId) {
-        const user = DemoStore.state.users.find(u => u.id === userId);
-        if (!user) return;
+      async loadCloudUser(authUser) {
+        const { data: profile, error } = await this.supabase
+          .from('profiles')
+          .select('id, email, full_name, phone, role')
+          .eq('id', authUser.id)
+          .single();
+        if (error) throw error;
+        if (!profile) throw new Error('لم يتم العثور على ملف الحساب');
+
+        const roleLabels = { admin: 'مدير النظام', staff: 'موظف', student: 'دارس' };
+        this.currentUser = {
+          id: profile.id,
+          email: profile.email || authUser.email,
+          name: profile.full_name || authUser.email,
+          phone: profile.phone,
+          role: profile.role,
+          roleLabel: roleLabels[profile.role] || 'دارس',
+          status: 'نشط',
+          points: 0
+        };
+        const { data: profiles, error: profilesError } = await this.supabase
+          .from('profiles')
+          .select('id, email, full_name, phone, role')
+          .order('created_at', { ascending: false });
+        if (profilesError) throw profilesError;
+        this.cloudProfiles = (profiles || []).map(item => ({
+          ...item,
+          name: item.full_name || item.email,
+          roleLabel: roleLabels[item.role] || 'دارس',
+          status: 'نشط'
+        }));
+        return this.currentUser;
+      },
+
+      async finishLogin(user) {
         this.currentUser = user;
-        DemoStore.setSession(user.id);
         this.currentRoute = 'dashboard';
         DemoStore.state.liveActivities.unshift({
           id: genId('LV'),
@@ -676,20 +723,35 @@
         this.render();
       },
 
-      handleLoginSubmit(e) {
+      async handleLoginSubmit(e) {
         e.preventDefault();
         const email = document.getElementById('login-email').value.trim();
         const pass = document.getElementById('login-pass').value;
-        const user = DemoStore.state.users.find(u => u.email.toLowerCase() === email.toLowerCase() && u.password === pass);
-        if (!user) {
-          this.toast('بيانات الدخول غير صحيحة. يمكنك استخدام بطاقات الدخول السريع.', 'error');
+        let data;
+        let error;
+        try {
+          ({ data, error } = await this.supabase.auth.signInWithPassword({ email, password: pass }));
+        } catch (requestError) {
+          this.toast(`تعذر الاتصال بخدمة تسجيل الدخول: ${requestError.message}`, 'error');
           return;
         }
-        this.quickLogin(user.id);
+        if (error) {
+          this.toast(error.message, 'error');
+          return;
+        }
+        try {
+          await this.loadCloudUser(data.user);
+          await this.finishLogin(this.currentUser);
+        } catch (profileError) {
+          console.error('تعذر تحميل ملف الحساب:', profileError);
+          await this.supabase.auth.signOut();
+          this.currentUser = null;
+          this.toast('تم تسجيل الدخول لكن تعذر تحميل ملف الحساب. تحقق من إعداد قاعدة البيانات.', 'error');
+        }
       },
 
       openRegisterModal() {
-        this.openModal('إنشاء حساب تجريبي جديد', `
+        this.openModal('إنشاء حساب جديد', `
           <form onsubmit="UIController.handleRegister(event)" class="space-y-3">
             <div>
               <label class="block text-sm font-bold mb-1">الاسم الكامل</label>
@@ -697,20 +759,13 @@
             </div>
             <div>
               <label class="block text-sm font-bold mb-1">البريد الإلكتروني</label>
-              <input id="reg-email" type="email" required class="input-field" placeholder="name@furqan.demo" />
+              <input id="reg-email" type="email" autocomplete="email" required class="input-field" placeholder="name@example.com" />
             </div>
             <div>
-              <label class="block text-sm font-bold mb-1">نوع الحساب التجريبي</label>
-              <select id="reg-role" class="input-field">
-                <option value="student">دارس</option>
-                <option value="staff">موظف</option>
-              </select>
+              <label class="block text-sm font-bold mb-1">كلمة المرور</label>
+              <input id="reg-pass" type="password" required minlength="8" class="input-field" placeholder="8 أحرف على الأقل" />
             </div>
-            <div>
-              <label class="block text-sm font-bold mb-1">كلمة المرور (تجريبية)</label>
-              <input id="reg-pass" type="password" required class="input-field" placeholder="••••••" />
-            </div>
-            <button type="submit" class="btn-primary w-full mt-2"><i class="fa-solid fa-user-plus"></i> إنشاء الحساب والدخول</button>
+            <button type="submit" class="btn-primary w-full mt-2"><i class="fa-solid fa-user-plus"></i> إنشاء الحساب</button>
           </form>
         `);
       },
@@ -719,33 +774,101 @@
         e.preventDefault();
         const name = document.getElementById('reg-name').value.trim();
         const email = document.getElementById('reg-email').value.trim();
-        const role = document.getElementById('reg-role').value;
         const password = document.getElementById('reg-pass').value;
-        if (DemoStore.state.users.some(u => u.email.toLowerCase() === email.toLowerCase())) {
-          this.toast('هذا البريد مسجل مسبقاً', 'error');
+        let data;
+        let error;
+        try {
+          ({ data, error } = await this.supabase.auth.signUp({
+            email,
+            password,
+            options: { data: { full_name: name } }
+          }));
+        } catch (requestError) {
+          this.toast(`تعذر الاتصال بخدمة التسجيل: ${requestError.message}`, 'error');
           return;
         }
-        const newUser = {
-          id: genId('USR'),
-          name,
-          email,
-          password,
-          role,
-          roleLabel: role === 'staff' ? 'موظف' : 'دارس',
-          title: role === 'staff' ? 'موظف جديد' : 'دارس مسجل حديثاً',
-          phone: '0500000000',
-          status: 'نشط',
-          points: 50
-        };
-        DemoStore.state.users.push(newUser);
-        await DemoStore.save('register');
+        if (error) {
+          this.toast(error.message, 'error');
+          return;
+        }
         this.closeModal();
-        this.quickLogin(newUser.id);
+        if (!data.session) {
+          this.toast('تم إنشاء الحساب. افتح رسالة البريد لتأكيده، ثم سجّل الدخول.', 'success');
+          return;
+        }
+        try {
+          await this.loadCloudUser(data.user);
+          await this.finishLogin(this.currentUser);
+        } catch (profileError) {
+          console.error('تعذر تحميل ملف الحساب الجديد:', profileError);
+          await this.supabase.auth.signOut();
+          this.currentUser = null;
+          this.toast('أُنشئ الحساب، لكن تعذر تحميل ملفه. تأكد من تنفيذ إعداد Supabase.', 'error');
+        }
       },
 
-      logout() {
-        DemoStore.setSession(null);
+      async sendPasswordReset() {
+        const email = document.getElementById('login-email').value.trim();
+        if (!email) {
+          this.toast('أدخل بريدك الإلكتروني أولاً', 'warning');
+          return;
+        }
+        let error;
+        try {
+          ({ error } = await this.supabase.auth.resetPasswordForEmail(email, {
+            redirectTo: `${window.location.origin}${window.location.pathname}`
+          }));
+        } catch (requestError) {
+          this.toast(`تعذر الاتصال بخدمة الحسابات: ${requestError.message}`, 'error');
+          return;
+        }
+        this.toast(error ? error.message : 'إذا كان البريد مسجلاً، ستصلك رسالة لاستعادة كلمة المرور.', error ? 'error' : 'success');
+      },
+
+      openPasswordRecoveryModal() {
+        this.openModal('تعيين كلمة مرور جديدة', `
+          <form onsubmit="UIController.handlePasswordUpdate(event)" class="space-y-4">
+            <label class="block text-sm font-bold">
+              كلمة المرور الجديدة
+              <input id="recovery-password" type="password" minlength="8" required class="input-field mt-1" autocomplete="new-password" />
+            </label>
+            <button type="submit" class="btn-primary w-full">حفظ كلمة المرور</button>
+          </form>
+        `);
+      },
+
+      async handlePasswordUpdate(e) {
+        e.preventDefault();
+        const password = document.getElementById('recovery-password').value;
+        let error;
+        try {
+          ({ error } = await this.supabase.auth.updateUser({ password }));
+        } catch (requestError) {
+          this.toast(`تعذر تحديث كلمة المرور: ${requestError.message}`, 'error');
+          return;
+        }
+        if (error) {
+          this.toast(error.message, 'error');
+          return;
+        }
+        this.closeModal();
+        this.toast('تم تحديث كلمة المرور بنجاح', 'success');
+      },
+
+      async logout() {
+        let error;
+        try {
+          ({ error } = await this.supabase.auth.signOut());
+        } catch (requestError) {
+          this.toast(`تعذر تسجيل الخروج: ${requestError.message}`, 'error');
+          return;
+        }
+        if (error) {
+          this.toast(error.message, 'error');
+          return;
+        }
         this.currentUser = null;
+        this.cloudProfiles = [];
         this.notifDropdownOpen = false;
         this.mobileMenuOpen = false;
         this.toast('تم تسجيل الخروج بنجاح', 'info');
@@ -791,7 +914,7 @@
                   <span>التخزين المحلي:</span>
                   <span class="font-bold">${escapeHTML(DemoStore.storageMode)}</span>
                 </div>
-                <div class="text-[11px] opacity-75">نسخة تجريبية 100% دون خادم</div>
+                <div class="text-[11px] opacity-75">الحسابات على Supabase والبيانات التجريبية محلية</div>
               </div>
             </aside>
 
@@ -824,7 +947,7 @@
                         ${isOnline ? 'متصل' : 'دون اتصال'}
                       </span>
                       <span>•</span>
-                      <span>وضع المعاينة المحلي (${escapeHTML(this.currentUser.roleLabel)})</span>
+                      <span>حساب Supabase • ${escapeHTML(this.currentUser.roleLabel)}</span>
                     </div>
                   </div>
                 </div>
@@ -955,7 +1078,7 @@
         return `
           <div class="min-h-screen flex items-center justify-center p-4" style="background: radial-gradient(circle at top right, var(--primary-soft), transparent 45%), var(--bg-app)">
             <div class="w-full max-w-5xl grid lg:grid-cols-2 gap-6 items-center">
-              <!-- Brand & Demo Roles -->
+              <!-- Brand -->
               <div class="space-y-5">
                 <div class="flex items-center gap-3">
                   <div class="w-14 h-14 rounded-2xl flex items-center justify-center shadow-xl" style="background: linear-gradient(135deg, var(--primary), #3f101b); color: var(--accent)">
@@ -963,54 +1086,35 @@
                   </div>
                   <div>
                     <h1 class="text-2xl sm:text-3xl font-extrabold">منظومة فرقان الذكية <span style="color: var(--accent)">V2</span></h1>
-                    <p class="text-sm font-medium" style="color: var(--text-muted)">منصة تعليمية وإدارية تجريبية متكاملة (PWA • 100% Client-Side)</p>
-                  </div>
-                </div>
-
-                <div class="card p-4 space-y-3">
-                  <div class="flex items-center justify-between">
-                    <h2 class="font-extrabold text-sm"><i class="fa-solid fa-bolt ml-1" style="color: var(--accent)"></i> الدخول السريع بالحسابات التجريبية</h2>
-                    <span class="badge" style="background: var(--accent-soft); color: var(--text-main)">بيانات محلية فقط</span>
-                  </div>
-                  <div class="grid sm:grid-cols-3 gap-2.5">
-                    ${[
-                      { id: 'USR-ADMIN', label: 'مدير النظام', icon: 'fa-user-shield', desc: 'كامل الصلاحيات' },
-                      { id: 'USR-STAFF', label: 'موظف / مشرف', icon: 'fa-user-tie', desc: 'إدارة الحلقات والطلاب' },
-                      { id: 'USR-STUDENT', label: 'دارس', icon: 'fa-user-graduate', desc: 'بوابة التعلم والحضور' }
-                    ].map(acc => `
-                      <button onclick="UIController.quickLogin('${acc.id}')" class="p-3 rounded-xl border text-right hover:border-amber-500 transition-all" style="background: var(--bg-surface-2); border-color: var(--border)">
-                        <i class="fa-solid ${acc.icon} text-lg mb-2" style="color: var(--primary)"></i>
-                        <div class="font-extrabold text-sm">${acc.label}</div>
-                        <div class="text-[11px]" style="color: var(--text-muted)">${acc.desc}</div>
-                      </button>
-                    `).join('')}
+                    <p class="text-sm font-medium" style="color: var(--text-muted)">منصة تعليمية وإدارية لجمعية فرقان</p>
                   </div>
                 </div>
 
                 <div class="text-xs leading-relaxed p-3 rounded-xl border" style="background: var(--bg-surface); border-color: var(--border); color: var(--text-muted)">
                   <i class="fa-solid fa-shield-halved ml-1" style="color: var(--primary)"></i>
-                  <strong>تنويه معماري:</strong> هذا الإصدار التجريبي يعمل بالكامل دون قاعدة بيانات أو خادم خلفي. يتم حفظ التغييرات محلياً عبر <strong>IndexedDB</strong> مع مزامنة بين التبويبات عبر <strong>BroadcastChannel</strong>.
+                  سجّل بحسابك للتحقق من هويتك. حسابات المستخدمين محفوظة بأمان في Supabase، بينما بيانات الأقسام ما زالت تجريبية ومحلية في هذه المرحلة.
                 </div>
               </div>
 
               <!-- Login Form -->
               <div class="card p-6 sm:p-8">
                 <h2 class="text-xl font-extrabold mb-1">تسجيل الدخول</h2>
-                <p class="text-sm mb-5" style="color: var(--text-muted)">أدخل بيانات حسابك التجريبي (كلمة المرور الافتراضية للعرض: <code>123</code>)</p>
+                <p class="text-sm mb-5" style="color: var(--text-muted)">أدخل البريد الإلكتروني وكلمة المرور لحسابك.</p>
+                ${this.startupError ? `<div class="p-3 mb-4 rounded-xl border border-red-300 bg-red-50 text-red-700 text-sm">${escapeHTML(this.startupError)}</div>` : ''}
                 <form onsubmit="UIController.handleLoginSubmit(event)" class="space-y-4">
                   <div>
                     <label class="block text-sm font-bold mb-1.5">البريد الإلكتروني</label>
-                    <input id="login-email" type="email" value="admin@furqan.demo" required class="input-field" />
+                    <input id="login-email" type="email" autocomplete="email" required class="input-field" />
                   </div>
                   <div>
                     <label class="block text-sm font-bold mb-1.5">كلمة المرور</label>
-                    <input id="login-pass" type="password" value="123" required class="input-field" />
+                    <input id="login-pass" type="password" autocomplete="current-password" required class="input-field" />
                   </div>
-                  <button type="submit" class="btn-primary w-full py-3"><i class="fa-solid fa-right-to-bracket"></i> دخول إلى المنظومة</button>
+                  <button type="submit" ${this.startupError ? 'disabled' : ''} class="btn-primary w-full py-3"><i class="fa-solid fa-right-to-bracket"></i> دخول إلى المنظومة</button>
                 </form>
                 <div class="flex items-center justify-between mt-4 pt-4 border-t text-sm" style="border-color: var(--border)">
-                  <button onclick="UIController.openRegisterModal()" class="font-bold hover:underline" style="color: var(--primary)">إنشاء حساب جديد</button>
-                  <button onclick="UIController.toast('ميزة استعادة كلمة المرور تجريبية فقط في وضع المعاينة.', 'info')" class="font-medium hover:underline" style="color: var(--text-muted)">نسيت كلمة المرور؟</button>
+                  <button ${this.startupError ? 'disabled' : ''} onclick="UIController.openRegisterModal()" class="font-bold hover:underline" style="color: var(--primary)">إنشاء حساب جديد</button>
+                  <button type="button" onclick="UIController.sendPasswordReset()" class="font-medium hover:underline" style="color: var(--text-muted)">نسيت كلمة المرور؟</button>
                 </div>
               </div>
             </div>
@@ -1242,7 +1346,7 @@
               <div class="card p-4 flex items-center gap-3">
                 <div class="w-11 h-11 rounded-2xl flex items-center justify-center" style="background: var(--accent-soft); color: var(--primary)"><i class="fa-solid fa-users"></i></div>
                 <div>
-                  <div class="text-xs font-bold" style="color: var(--text-muted)">مستخدمون نشطون تجريبياً</div>
+                  <div class="text-xs font-bold" style="color: var(--text-muted)">حسابات تجريبية محفوظة محلياً</div>
                   <div class="font-extrabold text-lg">${s.users.length}</div>
                 </div>
               </div>
@@ -1563,7 +1667,7 @@
       viewAccounts() {
         return `
           <div class="card p-5 overflow-x-auto">
-            <h3 class="font-extrabold mb-4">إدارة الحسابات والصلاحيات (حصري لمدير النظام)</h3>
+            <h3 class="font-extrabold mb-4">الحسابات المسجلة — تغيير الأدوار يتم من لوحة Supabase</h3>
             <table class="w-full text-sm text-right border-collapse min-w-[600px]">
               <thead>
                 <tr class="border-b" style="border-color: var(--border); color: var(--text-muted)">
@@ -1574,14 +1678,14 @@
                 </tr>
               </thead>
               <tbody>
-                ${DemoStore.state.users.map(u => `
+                ${this.cloudProfiles.map(u => `
                   <tr class="border-b" style="border-color: var(--border)">
                     <td class="py-2.5 font-bold">${escapeHTML(u.name)}</td>
                     <td class="py-2.5">${escapeHTML(u.email)}</td>
                     <td class="py-2.5"><span class="badge" style="background: var(--primary-soft); color: var(--primary)">${escapeHTML(u.roleLabel)}</span></td>
-                    <td class="py-2.5"><span class="badge bg-emerald-500/15 text-emerald-700">${escapeHTML(u.status)}</span></td>
+                    <td class="py-2.5"><span class="badge bg-emerald-500/15 text-emerald-700">نشط</span></td>
                   </tr>
-                `).join('')}
+                `).join('') || `<tr><td colspan="4" class="py-4 text-center" style="color: var(--text-muted)">لا توجد حسابات ظاهرة لهذا المستخدم.</td></tr>`}
               </tbody>
             </table>
           </div>
@@ -2109,14 +2213,6 @@
               <div>
                 <div class="font-extrabold">${escapeHTML(this.currentUser.name)}</div>
                 <div class="text-xs" style="color: var(--text-muted)">${escapeHTML(this.currentUser.email)} • ${escapeHTML(this.currentUser.roleLabel)}</div>
-              </div>
-            </div>
-            <div class="space-y-2">
-              <div class="text-xs font-bold" style="color: var(--text-muted)">تبديل سريع للدور التجريبي:</div>
-              <div class="grid grid-cols-3 gap-2">
-                <button onclick="UIController.closeModal(); UIController.quickLogin('USR-ADMIN')" class="btn-outline text-xs">مدير</button>
-                <button onclick="UIController.closeModal(); UIController.quickLogin('USR-STAFF')" class="btn-outline text-xs">موظف</button>
-                <button onclick="UIController.closeModal(); UIController.quickLogin('USR-STUDENT')" class="btn-outline text-xs">دارس</button>
               </div>
             </div>
             <button onclick="UIController.closeModal(); UIController.logout()" class="btn-outline w-full text-red-600 border-red-300"><i class="fa-solid fa-right-from-bracket"></i> تسجيل الخروج</button>
